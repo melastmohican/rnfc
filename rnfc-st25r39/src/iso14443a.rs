@@ -128,6 +128,7 @@ impl<'d, I: Interface + 'd, IrqPin: InputPin + Wait + 'd> ll::Reader for Iso1444
 
         let is_anticoll = matches!(opts, ll::Frame::Anticoll { .. });
 
+        let short_rx = matches!(opts, ll::Frame::StandardShortRx { .. });
         let (raw, cmd, timeout_1fc) = match opts {
             ll::Frame::ReqA => (true, Command::TransmitReqa, NFCA_FDTMIN),
             ll::Frame::WupA => (true, Command::TransmitWupa, NFCA_FDTMIN),
@@ -137,12 +138,12 @@ impl<'d, I: Interface + 'd, IrqPin: InputPin + Wait + 'd> ll::Reader for Iso1444
                 this.iface.write_fifo(&tx[..(bits + 7) / 8]).map_err(Error::Interface)?;
                 (true, Command::TransmitWithoutCrc, NFCA_FDTMIN)
             }
-            ll::Frame::Standard { timeout_1fc, .. } => {
+            ll::Frame::Standard { timeout_1fc, .. } | ll::Frame::StandardShortRx { timeout_1fc, .. } => {
                 let bits = tx.len() * 8;
                 this.regs().num_tx_bytes2().write_value((bits as u8).into())?;
                 this.regs().num_tx_bytes1().write_value((bits >> 8) as u8)?;
                 this.iface.write_fifo(tx).map_err(Error::Interface)?;
-                (false, Command::TransmitWithCrc, timeout_1fc)
+                (short_rx, Command::TransmitWithCrc, timeout_1fc)
             }
         };
         this.regs().corr_conf1().write(|w| {
@@ -183,11 +184,11 @@ impl<'d, I: Interface + 'd, IrqPin: InputPin + Wait + 'd> ll::Reader for Iso1444
                     debug!("RX: Framing");
                     return Err(Error::Framing);
                 }
-                if this.irq(Interrupt::Par) {
+                if !short_rx && this.irq(Interrupt::Par) {
                     debug!("RX: Parity");
                     return Err(Error::Parity);
                 }
-                if this.irq(Interrupt::Crc) {
+                if !short_rx && this.irq(Interrupt::Crc) {
                     debug!("RX: Crc");
                     return Err(Error::Crc);
                 }
@@ -230,13 +231,26 @@ impl<'d, I: Interface + 'd, IrqPin: InputPin + Wait + 'd> ll::Reader for Iso1444
             debug!("RX: FifoUnderflow");
             return Err(Error::FifoUnderflow);
         }
-        if stat.np_lb() {
+        if !short_rx && stat.np_lb() {
             debug!("RX: FramingLastByteMissingParity");
             return Err(Error::FramingLastByteMissingParity);
         }
 
         let mut rx_bytes = this.regs().fifo_status1().read()? as usize;
         rx_bytes |= (stat.fifo_b() as usize) << 8;
+
+        if short_rx {
+            // Same acceptance rule as ST's RFAL (rfalErrorHandling, "T2T 4 bit ACK / NAK"): the
+            // frame must end in an incomplete byte and be exactly one byte long. The CRC and parity
+            // flags are expected for such a frame and were ignored above. Returns the bit count.
+            let lb = stat.fifo_lb() as usize;
+            if rx_bytes != 1 || lb == 0 || rx.is_empty() {
+                debug!("RX: not a short frame: {} bytes, {} bits in last byte", rx_bytes, lb);
+                return Err(Error::Framing);
+            }
+            this.iface.read_fifo(&mut rx[..1]).map_err(Error::Interface)?;
+            return Ok(lb);
+        }
 
         if let ll::Frame::Anticoll { bits } = opts {
             let full_bytes = bits / 8;

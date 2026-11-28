@@ -5,6 +5,10 @@ use core::fmt::Debug;
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Frame {
     Standard { timeout_1fc: u32 },
+    /// Like `Standard`, but the reply is a 4-bit ACK/NACK without CRC (Type 2 WRITE). The CRC and
+    /// parity flags are ignored, but only a one-byte frame ending in an incomplete byte is accepted.
+    /// Returns the number of valid bits (4 for an ACK/NAK), with the value in `rx[0]`.
+    StandardShortRx { timeout_1fc: u32 },
     WupA,
     ReqA,
     Anticoll { bits: usize },
